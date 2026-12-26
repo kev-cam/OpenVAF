@@ -273,7 +273,20 @@ impl<'a, 'u> DerivativeBuilder<'a, 'u> {
             InstructionData::Binary { opcode: Opcode::Pow, args: [base, _] } => {
                 if let Some(derivatives) = derivatives {
                     let inst = self.dst.0;
-                    let is_base_zero = self.ins().feq(base, F_ZERO);
+                    // The derivatives are built from the result divided by the base, so
+                    // they are only calculated for a base that is a normal number:
+                    // |base| >= f64::MIN_POSITIVE. For a zero the quotient is 0/0. For a
+                    // denormal number 1/base overflows, and LLVM may multiply by it where
+                    // a division is written (fast-math flag arcp, and several divisions by
+                    // one base): the derivative of a result that underflowed would be
+                    // 0*inf = NaN. Both are taken as a base of zero, with derivatives of
+                    // zero. A NaN base goes that way too; the result is NaN there anyway.
+                    let min = self.func.dfg.f64const(f64::MIN_POSITIVE);
+                    let n_min = self.func.dfg.f64const(-f64::MIN_POSITIVE);
+                    let is_above = self.ins().fge(base, min);
+                    let is_below = self.ins().fle(base, n_min);
+                    // at most one of the two holds, so this is their "or"
+                    let is_base_normal = self.ins().bne(is_above, is_below);
 
                     let old_block =
                         self.func.layout.inst_block(inst).expect("instruction is attached");
@@ -286,7 +299,7 @@ impl<'a, 'u> DerivativeBuilder<'a, 'u> {
                     };
                     let calculate_derivative_block = self.func.layout.make_block();
                     self.func.layout.insert_block_after(calculate_derivative_block, old_block);
-                    self.ins().br(is_base_zero, new_block, calculate_derivative_block);
+                    self.ins().br(is_base_normal, calculate_derivative_block, new_block);
 
                     // insert into the newly created block
                     self.new_block = Some(calculate_derivative_block);
@@ -298,7 +311,7 @@ impl<'a, 'u> DerivativeBuilder<'a, 'u> {
                     let res = self.func.dfg.first_result(inst);
 
                     // replace the calculates derivatives with phis that return
-                    // 0 in case that base is zero to ensure numerical stability
+                    // 0 in case that base is zero or denormal to ensure numerical stability
                     // requires collecting derivatives into a temporary vector
                     // because we are going to overwrite derivatives that are required
                     // for looking up higher order derivatives
@@ -674,13 +687,22 @@ impl<'a, 'u> DerivativeBuilder<'a, 'u> {
             //     lhs_cache
             // }
 
-            // pow(x,y) -> pow(x,y)*(x'*y/x + ln(x) * y')
+            // pow(x,y) -> x' * y*pow(x,y)/x + y' * ln(x)*pow(x,y)
+            //
+            // y*pow(x,y)/x is (y*pow(x,y))/x and NOT pow(x,y)*(y/x): for the smallest
+            // normal numbers y/x overflows once y > 4, where the result has underflowed to
+            // zero, and 0*inf = NaN. The quotient of the product is zero there.
             Opcode::Pow => {
-                let arg1_div_arg0 = if arg1 == arg0 { F_ONE } else { self.ins().fdiv(arg1, arg0) };
+                let dres_dx = if arg1 == arg0 {
+                    // pow(x,x): y/x = 1
+                    res
+                } else {
+                    let y_res = self.ins().fmul(arg1, res);
+                    self.ins().fdiv(y_res, arg0)
+                };
                 let ln_x = self.ins().ln(arg0);
-                cache[2] = res.into();
-                cache[1] = ln_x.into();
-                arg1_div_arg0
+                cache[1] = self.ins().fmul(ln_x, res).into();
+                dres_dx
             }
             _ => return cache,
         };
@@ -899,7 +921,28 @@ impl<'a, 'u> DerivativeBuilder<'a, 'u> {
                     self.ins().fdiv(darg, cache[0].unwrap_unchecked())
                 }
 
-            Opcode::Pow | Opcode::Atan2 => {
+            // x' * cache[0] + y' * cache[1]
+            Opcode::Pow => {
+                let dlhs = arg_derivative(self, 0);
+                let drhs = arg_derivative(self, 1);
+
+                let sum1 = match dlhs {
+                    F_ZERO => F_ZERO,
+                    F_ONE => cache[0].unwrap_unchecked(),
+                    _ => self.ins().fmul(dlhs, cache[0].unwrap_unchecked()),
+                };
+                let sum2 = match drhs {
+                    F_ZERO => F_ZERO,
+                    F_ONE => cache[1].unwrap_unchecked(),
+                    _ => self.ins().fmul(drhs, cache[1].unwrap_unchecked()),
+                };
+                match (sum1, sum2) {
+                    (F_ZERO, sum) | (sum, F_ZERO) => sum,
+                    _ => self.ins().fadd(sum1, sum2),
+                }
+            }
+
+            Opcode::Atan2 => {
                 let dlhs = arg_derivative(self, 0);
                 let drhs = arg_derivative(self, 1);
 

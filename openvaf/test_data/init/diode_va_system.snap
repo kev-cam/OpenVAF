@@ -6,21 +6,21 @@
 {
     cslot0: (
         (
-            Some(ClassId(76)),
+            Some(ClassId(80)),
             0,
         ),
         Real,
     ),
     cslot1: (
         (
-            Some(ClassId(193)),
+            Some(ClassId(202)),
             0,
         ),
         Real,
     ),
     cslot2: (
         (
-            Some(ClassId(202)),
+            Some(ClassId(211)),
             0,
         ),
         Real,

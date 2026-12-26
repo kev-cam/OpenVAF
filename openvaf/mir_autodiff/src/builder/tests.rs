@@ -37,7 +37,8 @@ fn check_simple(src: &str, data_flow_result: Expect) {
     data_flow_result.assert_eq(&func.to_debug_string());
 }
 
-fn check_num(src: &str, data_flow_result: Expect, args: &[f64], num: f64) {
+/// Differentiates `src` and runs it with `args` for v10, v11: the function and its v100.
+fn diff_and_run(src: &str, args: &[f64]) -> (mir::Function, f64) {
     let (mut func, _) = parse_function(src).unwrap();
     let mut cfg = ControlFlowGraph::new();
     cfg.compute(&func);
@@ -67,6 +68,11 @@ fn check_num(src: &str, data_flow_result: Expect, args: &[f64], num: f64) {
     );
     interpret.run();
     let val: f64 = interpret.state.read(100u32.into());
+    (func, val)
+}
+
+fn check_num(src: &str, data_flow_result: Expect, args: &[f64], num: f64) {
+    let (func, val) = diff_and_run(src, args);
     // we use mathematically simplified formulations which can round quite differently so use a more
     // generate epsilon (relative error of 1.6e-15 is fine)
     let margin = F64Margin::default().epsilon(10f64 * f64::EPSILON);
@@ -735,33 +741,138 @@ fn second_order_pow() {
             inst0 = const fn %ddx_v10(1) -> 1
             v3 = fconst 0.0
             v6 = fconst 0x1.0000000000000p0
+            v101 = fconst 0x1.0000000000000p-1022
+            v102 = fconst -0x1.0000000000000p-1022
 
         block0:
             v12 = pow v10, v10
-            v101 = feq v10, v3
-            br v101, block1, block2
+            v103 = fge v10, v101
+            v104 = fle v10, v102
+            v105 = bne v103, v104
+            br v105, block2, block1
 
         block2:
-            v102 = ln v10
-            v103 = fadd v6, v102
-            v104 = fmul v103, v12
-            v105 = fdiv v6, v10
-            v106 = fadd v3, v105
+            v106 = ln v10
             v107 = fmul v106, v12
-            v108 = fmul v104, v103
-            v109 = fadd v107, v108
+            v108 = fadd v12, v107
+            v109 = fdiv v6, v10
+            v110 = fmul v109, v12
+            v111 = fmul v108, v106
+            v112 = fadd v110, v111
+            v113 = fadd v108, v112
             jmp block1
 
         block1:
-            v110 = phi [v3, block0], [v104, block2]
-            v111 = phi [v3, block0], [v109, block2]
-            v100 = optbarrier v111
+            v114 = phi [v3, block0], [v108, block2]
+            v115 = phi [v3, block0], [v113, block2]
+            v100 = optbarrier v115
         }
     "#]];
 
     let v10 = 2f64;
     let res = v10.powf(v10) * (v10.ln() + 1.0).powi(2) + v10.powf(v10 - 1f64);
     check_num(src, expect, &[v10], res);
+}
+
+/// The derivatives of pow(x, y) are built from the result divided by x. They must be
+/// finite where the result underflows to zero and y/x overflows (x just above the
+/// denormal numbers), and for a denormal x, where 1/x overflows: that base is taken as
+/// zero, with derivatives of zero.
+#[test]
+fn pow_small_base() {
+    let ddx = r##"
+        function %bar(v10, v11) {
+            fn0 = const fn %ddx_v10(1) -> 1
+
+        block0:
+            v12 = pow v10, v11
+            v14 = call fn0 (v12)
+            v100 = optbarrier v14
+        }"##;
+    let expect = expect![[r#"
+        function %bar(v10, v11) {
+            inst0 = const fn %ddx_v10(1) -> 1
+            v3 = fconst 0.0
+            v101 = fconst 0x1.0000000000000p-1022
+            v102 = fconst -0x1.0000000000000p-1022
+
+        block0:
+            v12 = pow v10, v11
+            v103 = fge v10, v101
+            v104 = fle v10, v102
+            v105 = bne v103, v104
+            br v105, block2, block1
+
+        block2:
+            v106 = fmul v11, v12
+            v107 = fdiv v106, v10
+            v108 = ln v10
+            v109 = fmul v108, v12
+            jmp block1
+
+        block1:
+            v110 = phi [v3, block0], [v107, block2]
+            v100 = optbarrier v110
+        }
+    "#]];
+    // ordinary values: y*x^(y-1)
+    check_num(ddx, expect, &[2.0, 3.0], 12.0);
+
+    let ddy = r##"
+        function %bar(v10, v11) {
+            fn0 = const fn %ddx_v10(1) -> 1
+            fn1 = const fn %ddx_v11(1) -> 1
+
+        block0:
+            v12 = pow v10, v11
+            v14 = call fn1 (v12)
+            v100 = optbarrier v14
+        }"##;
+
+    let denormal = 1e-320;
+    assert!(denormal > 0.0 && denormal < f64::MIN_POSITIVE);
+    let cases: &[(&str, f64, f64, f64)] = &[
+        // (function, x, y, derivative)
+        //
+        // the smallest normal numbers: 7/x overflows, x^7 is zero
+        (ddx, f64::MIN_POSITIVE, 7.0, 0.0),
+        (ddx, -f64::MIN_POSITIVE, 7.0, 0.0),
+        (ddx, 3e-308, 7.0, 0.0),
+        // a small base whose derivative is large: 0.5/sqrt(x)
+        (ddx, 3e-308, 0.5, 0.5 / 3e-308f64.sqrt()),
+        (ddx, 1e-200, 0.5, 5e99),
+        // pow(x, 1) = x
+        (ddx, f64::MIN_POSITIVE, 1.0, 1.0),
+        (ddx, 1e-200, 1.0, 1.0),
+        // a result that underflows and one that does not
+        (ddx, 1e-200, 2.0, 0.0),
+        (ddx, 1e-100, 2.0, 2e-100),
+        (ddx, -1e-100, 2.0, -2e-100),
+        (ddx, -1e-100, 3.0, 3e-200),
+        // denormal numbers and zero: taken as zero
+        (ddx, denormal, 2.0, 0.0),
+        (ddx, -denormal, 2.0, 0.0),
+        (ddx, denormal, 7.0, 0.0),
+        (ddx, denormal, 0.5, 0.0),
+        (ddx, denormal, 1.0, 0.0),
+        (ddx, 0.0, 2.0, 0.0),
+        (ddx, 0.0, 0.5, 0.0),
+        (ddx, -0.0, 2.0, 0.0),
+        // by the exponent: ln(x)*x^y
+        (ddy, 2.0, 3.0, 8.0 * 2f64.ln()),
+        (ddy, 3e-308, 0.5, 3e-308f64.ln() * 3e-308f64.sqrt()),
+        (ddy, 3e-308, 7.0, 0.0),
+        (ddy, denormal, 0.5, 0.0),
+        (ddy, 0.0, 2.0, 0.0),
+    ];
+    for &(src, x, y, num) in cases {
+        let (_, val) = diff_and_run(src, &[x, y]);
+        let margin = F64Margin::default().epsilon(0.0).ulps(8);
+        assert!(
+            val.approx_eq(num, margin),
+            "x = {x:e}, y = {y}: derivative {val:e}, expected {num:e}"
+        );
+    }
 }
 
 #[test]
