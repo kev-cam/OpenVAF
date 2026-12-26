@@ -1949,6 +1949,7 @@ harness! {
         Test::new("clog2", &math::clog2),
         Test::new("expm1_ln1p", &math::expm1_ln1p),
         Test::new("atan2_derivative", &math::atan2_derivative),
+        Test::new("pow_small_base", &math::pow_small_base),
         Test::new("real_modulus_derivative", &math::real_modulus_derivative),
         Test::new("bitwise_negation", &math::bitwise_negation),
         Test::new("shift_right_constant", &math::shift_right_constant),

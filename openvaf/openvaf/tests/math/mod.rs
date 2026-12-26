@@ -268,6 +268,91 @@ endmodule
     Ok(())
 }
 
+// pow() of a base that is very small. The derivative by the base is built from the result
+// divided by the base, and has to be finite where the result has underflowed to zero: for
+// the smallest normal numbers (7/x overflows there) and for a denormal base, where 1/x
+// overflows and the base is taken as zero.
+//
+// The first and the third contribution had NaN in the Jacobian while the derivative was
+// pow(x,y)*(y/x): their base is of two unknowns, so the quotient is used twice and LLVM
+// does not rewrite it. The second has NaN for a denormal base if the derivative is
+// (y*pow(x,y))/x without the test for a normal base: with two powers of one base LLVM
+// divides once and multiplies by 1/x.
+pub fn pow_small_base() -> Result<()> {
+    if stdx::IS_CI && cfg!(windows) {
+        return Ok(());
+    }
+
+    const SRC: &str = r#"`include "disciplines.vams"
+module pow_test(a, b, c, o1, o2, o3);
+    inout a, b, c, o1, o2, o3;
+    electrical a, b, c, o1, o2, o3;
+    analog begin
+        I(o1) <+ -1e-3 * pow(V(a) - V(b), 2);
+        I(o2) <+ pow(0.5 * V(c), 2) + pow(0.5 * V(c), 3);
+        I(o3) <+ pow(V(a) - V(b), 7);
+    end
+endmodule
+"#;
+    let root_file: Utf8PathBuf =
+        Utf8PathBuf::try_from(std::env::temp_dir())?.join("openvaf_pow_small_base_test.va");
+    std::fs::write(&root_file, SRC)?;
+    let denormal = 1e-320;
+    assert!(denormal > 0.0 && denormal < f64::MIN_POSITIVE);
+    // with and without -s
+    for compact in [true, false] {
+        let libs = compile_and_load_modules(&root_file, compact);
+        assert_eq!(libs.len(), 1);
+        let desc = &libs[0];
+        let model = desc.new_model();
+        model.process_params()?;
+        let mut instance = model.new_instance();
+        let mut sim = instance.mock_simulation(&model, desc.num_terminals, 300.0)?;
+        // the base x = V(a) - V(b) = 0.5 * V(c)
+        let points = [
+            0.7,
+            -0.7,
+            2.5,
+            1e-100,
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+            2.5e-308,
+            denormal,
+            -denormal,
+            0.0,
+        ];
+        for x in points {
+            // a zero or denormal base has derivatives of zero
+            let normal = x.abs() >= f64::MIN_POSITIVE;
+            let d = |y: f64| if normal { y * x.powf(y - 1.0) } else { 0.0 };
+            sim.clear();
+            sim.set_voltage("a", x);
+            sim.set_voltage("b", 0.0);
+            sim.set_voltage("c", 2.0 * x);
+            let ret = instance.eval(&model, &mut sim, EvalFlags::empty());
+            assert!(ret.is_empty(), "compact = {compact}, x = {x:e}: eval returned {ret:?}");
+            instance.load_dae(&model, &mut sim);
+            let checks = [
+                ("I(o1)", sim.read_residual("o1").0, -1e-3 * x.powi(2)),
+                ("I(o2)", sim.read_residual("o2").0, x.powi(2) + x.powi(3)),
+                ("I(o3)", sim.read_residual("o3").0, x.powi(7)),
+                ("dI(o1)/dV(a)", sim.read_jacobian("o1", "a").0, -1e-3 * d(2.0)),
+                ("dI(o1)/dV(b)", sim.read_jacobian("o1", "b").0, 1e-3 * d(2.0)),
+                ("dI(o2)/dV(c)", sim.read_jacobian("o2", "c").0, 0.5 * (d(2.0) + d(3.0))),
+                ("dI(o3)/dV(a)", sim.read_jacobian("o3", "a").0, d(7.0)),
+                ("dI(o3)/dV(b)", sim.read_jacobian("o3", "b").0, -d(7.0)),
+            ];
+            for (what, val, expected) in checks {
+                assert!(
+                    val.is_finite() && (val - expected).abs() <= 1e-12 * expected.abs() + 1e-150,
+                    "compact = {compact}, x = {x:e}: {what} = {val:e}, expected {expected:e}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 // The derivatives of the modulus of two reals, x % y = x - trunc(x / y) * y:
 // 1 by x and -trunc(x / y) by y, away from the points where x / y is an integer.
 pub fn real_modulus_derivative() -> Result<()> {
